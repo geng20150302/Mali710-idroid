@@ -11,6 +11,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Locate and extract source zip
+        id: src
+        run: |
+          ZIP="iDroid-RC4-actions-with-NOTICES.zip"
+          test -f "$ZIP" || (echo "找不到 $ZIP，仓库根目录如下：" && ls -la && exit 1)
+          rm -rf src && mkdir -p src
+          unzip -q "$ZIP" -d src
+          BUILD_GPU="$(find src -name build-gpu.sh -path '*/scripts/*' | head -1)"
+          test -n "$BUILD_GPU" || (echo "解压后找不到 scripts/build-gpu.sh，下面是 src 目录结构：" && find src -maxdepth 4 | head -100 && exit 1)
+          ROOT="$(cd "$(dirname "$BUILD_GPU")/.." && pwd)"
+          echo "source_root=$ROOT" >> $GITHUB_OUTPUT
+          echo "源码根目录: $ROOT"
+          ls -la "$ROOT"
+          chmod +x "$ROOT"/scripts/*.sh 2>/dev/null || true
+
+      - name: Locate PanVK driver
+        id: panvk
+        run: |
+          SO="$(find . -name 'libvulkan_panfrost_rc4.so' | head -1)"
+          test -n "$SO" || (echo "找不到 libvulkan_panfrost_rc4.so，仓库结构如下：" && find . -maxdepth 4 -type f | head -100 && exit 1)
+          SO_ABS="$(cd "$(dirname "$SO")" && pwd)/$(basename "$SO")"
+          echo "so=$SO_ABS" >> $GITHUB_OUTPUT
+          echo "驱动: $SO_ABS"
+          file "$SO_ABS"
+          ls -lh "$SO_ABS"
+          NOTICE="$(dirname "$SO")/NOTICE.txt"
+          if [ -f "$NOTICE" ]; then
+            NOTICE_ABS="$(cd "$(dirname "$NOTICE")" && pwd)/$(basename "$NOTICE")"
+            echo "notice=$NOTICE_ABS" >> $GITHUB_OUTPUT
+            echo "许可: $NOTICE_ABS"
+          else
+            echo "未找到独立 NOTICE.txt，按你已合并许可处理"
+          fi
+
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
@@ -35,37 +69,43 @@ jobs:
       - name: Install Android packages
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          NDK_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;29\.[0-9.]+' | sort -V | tail -1)"
-          echo "NDK package: $NDK_PKG"
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "$NDK_PKG"
+          PLAT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-3[5-9]' | sort -V | tail -1)"
+          BT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;3[5-9]\.[0-9.]+' | sort -V | tail -1)"
+          NDK_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;2[7-9]\.[0-9.]+' | sort -V | tail -1)"
+          echo "PLAT=$PLAT_PKG"
+          echo "BT=$BT_PKG"
+          echo "NDK=$NDK_PKG"
+          sdkmanager "$PLAT_PKG" "$BT_PKG" "$NDK_PKG"
 
       - name: Install CMake, Ninja, uv
         run: |
           brew install cmake ninja
           curl -LsSf https://astral.sh/uv/install.sh | sh
 
-      - name: Check PanVK driver
-        run: |
-          test -f panvk/libvulkan_panfrost_rc4.so
-          file panvk/libvulkan_panfrost_rc4.so
-          ls -lh panvk/
-
       - name: Fetch GPU sources
-        run: scripts/gpu-sources.sh
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
+        run: |
+          cd "$SOURCE_ROOT"
+          scripts/gpu-sources.sh
 
       - name: Build GPU stack with PanVK
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
+          PANVK: ${{ steps.panvk.outputs.so }}
+          PANVK_NOTICES: ${{ steps.panvk.outputs.notice }}
         run: |
-          export PANVK="${{ github.workspace }}/panvk/libvulkan_panfrost_rc4.so"
-          if [ -f panvk/NOTICE.txt ]; then
-            export PANVK_NOTICES="${{ github.workspace }}/panvk/NOTICE.txt"
-          fi
+          cd "$SOURCE_ROOT"
           echo "PANVK=$PANVK"
-          echo "PANVK_NOTICES=${PANVK_NOTICES:-<未单独提供，按源码内已合并的许可处理>}"
+          echo "PANVK_NOTICES=${PANVK_NOTICES:-<未单独提供>}"
           scripts/build-gpu.sh lib bundle host
           scripts/build-gpu.sh driver
 
       - name: Build components
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
         run: |
+          cd "$SOURCE_ROOT"
           scripts/build.sh
           scripts/build-camera.sh
           scripts/build-audio.sh
@@ -73,10 +113,18 @@ jobs:
           scripts/build-installer.sh
 
       - name: Build APK
-        run: scripts/build-apk.sh
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
+        run: |
+          cd "$SOURCE_ROOT"
+          scripts/build-apk.sh
+          ls -lh build/apk/
 
       - name: Sign APK
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
         run: |
+          cd "$SOURCE_ROOT"
           keytool -genkeypair -v \
             -keystore "$RUNNER_TEMP/release.keystore" \
             -alias idroid -keyalg RSA -keysize 2048 -validity 10000 \
@@ -99,5 +147,5 @@ jobs:
         with:
           name: idroid-panvk
           path: |
-            build/apk/idroid-panvk-signed.apk
-            build/apk/idroid.apk
+            ${{ steps.src.outputs.source_root }}/build/apk/idroid-panvk-signed.apk
+            ${{ steps.src.outputs.source_root }}/build/apk/idroid.apk
