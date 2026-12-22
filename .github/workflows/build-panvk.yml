@@ -1,0 +1,103 @@
+name: Build iDroid with PanVK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Set up Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: latest
+
+      - name: Install Android packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          NDK_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;29\.[0-9.]+' | sort -V | tail -1)"
+          echo "NDK package: $NDK_PKG"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "$NDK_PKG"
+
+      - name: Install CMake, Ninja, uv
+        run: |
+          brew install cmake ninja
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Check PanVK driver
+        run: |
+          test -f panvk/libvulkan_panfrost_rc4.so
+          file panvk/libvulkan_panfrost_rc4.so
+          ls -lh panvk/
+
+      - name: Fetch GPU sources
+        run: scripts/gpu-sources.sh
+
+      - name: Build GPU stack with PanVK
+        run: |
+          export PANVK="${{ github.workspace }}/panvk/libvulkan_panfrost_rc4.so"
+          if [ -f panvk/NOTICE.txt ]; then
+            export PANVK_NOTICES="${{ github.workspace }}/panvk/NOTICE.txt"
+          fi
+          echo "PANVK=$PANVK"
+          echo "PANVK_NOTICES=${PANVK_NOTICES:-<未单独提供，按源码内已合并的许可处理>}"
+          scripts/build-gpu.sh lib bundle host
+          scripts/build-gpu.sh driver
+
+      - name: Build components
+        run: |
+          scripts/build.sh
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-dns.sh
+          scripts/build-installer.sh
+
+      - name: Build APK
+        run: scripts/build-apk.sh
+
+      - name: Sign APK
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/release.keystore" \
+            -alias idroid -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=iDroid Local, O=Local, C=CN"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort | tail -1)"
+          "$ZIPALIGN" -p -f 4 build/apk/idroid.apk build/apk/idroid-aligned.apk
+          "$APKSIGNER" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-key-alias idroid \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out build/apk/idroid-panvk-signed.apk \
+            build/apk/idroid-aligned.apk
+          "$APKSIGNER" verify --print-certs build/apk/idroid-panvk-signed.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-panvk
+          path: |
+            build/apk/idroid-panvk-signed.apk
+            build/apk/idroid.apk
