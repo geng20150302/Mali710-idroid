@@ -11,40 +11,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Locate and extract source zip
-        id: src
-        run: |
-          ZIP="iDroid-RC4-actions-with-NOTICES.zip"
-          test -f "$ZIP" || (echo "找不到 $ZIP，仓库根目录如下：" && ls -la && exit 1)
-          rm -rf src && mkdir -p src
-          unzip -q "$ZIP" -d src
-          BUILD_GPU="$(find src -name build-gpu.sh -path '*/scripts/*' | head -1)"
-          test -n "$BUILD_GPU" || (echo "解压后找不到 scripts/build-gpu.sh，下面是 src 目录结构：" && find src -maxdepth 4 | head -100 && exit 1)
-          ROOT="$(cd "$(dirname "$BUILD_GPU")/.." && pwd)"
-          echo "source_root=$ROOT" >> $GITHUB_OUTPUT
-          echo "源码根目录: $ROOT"
-          ls -la "$ROOT"
-          chmod +x "$ROOT"/scripts/*.sh 2>/dev/null || true
-
-      - name: Locate PanVK driver
-        id: panvk
-        run: |
-          SO="$(find . -name 'libvulkan_panfrost_rc4.so' | head -1)"
-          test -n "$SO" || (echo "找不到 libvulkan_panfrost_rc4.so，仓库结构如下：" && find . -maxdepth 4 -type f | head -100 && exit 1)
-          SO_ABS="$(cd "$(dirname "$SO")" && pwd)/$(basename "$SO")"
-          echo "so=$SO_ABS" >> $GITHUB_OUTPUT
-          echo "驱动: $SO_ABS"
-          file "$SO_ABS"
-          ls -lh "$SO_ABS"
-          NOTICE="$(dirname "$SO")/NOTICE.txt"
-          if [ -f "$NOTICE" ]; then
-            NOTICE_ABS="$(cd "$(dirname "$NOTICE")" && pwd)/$(basename "$NOTICE")"
-            echo "notice=$NOTICE_ABS" >> $GITHUB_OUTPUT
-            echo "许可: $NOTICE_ABS"
-          else
-            echo "未找到独立 NOTICE.txt，按你已合并许可处理"
-          fi
-
       - name: Set up JDK
         uses: actions/setup-java@v4
         with:
@@ -72,59 +38,89 @@ jobs:
           PLAT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'platforms;android-3[5-9]' | sort -V | tail -1)"
           BT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;3[5-9]\.[0-9.]+' | sort -V | tail -1)"
           NDK_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'ndk;2[7-9]\.[0-9.]+' | sort -V | tail -1)"
-          echo "PLAT=$PLAT_PKG"
-          echo "BT=$BT_PKG"
-          echo "NDK=$NDK_PKG"
+          echo "PLAT=$PLAT_PKG BT=$BT_PKG NDK=$NDK_PKG"
           sdkmanager "$PLAT_PKG" "$BT_PKG" "$NDK_PKG"
+          NDK_DIR="$(find "$ANDROID_SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> $GITHUB_ENV
 
       - name: Install CMake, Ninja, uv
         run: |
           brew install cmake ninja
           curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
 
-      - name: Fetch GPU sources
+      - name: Extract zip and locate source
+        id: src
+        run: |
+          ZIP="iDroid-RC4-actions-with-NOTICES.zip"
+          test -f "$ZIP" || (echo "找不到 $ZIP" && ls -la && exit 1)
+          rm -rf src && mkdir -p src
+          unzip -q "$ZIP" -d src
+          ROOT="$(find src -maxdepth 2 -type d -name 'iDroid-*' | head -1)"
+          test -n "$ROOT" || (echo "找不到源码目录" && find src -maxdepth 3 && exit 1)
+          echo "source_root=$ROOT" >> $GITHUB_OUTPUT
+          SO="$ROOT/local-rc4/libvulkan_panfrost_rc4.so"
+          NOTICE="$ROOT/local-rc4/NOTICES.txt"
+          test -f "$SO" || (echo "找不到 $SO" && find "$ROOT/local-rc4" -ls && exit 1)
+          test -f "$NOTICE" || (echo "找不到 $NOTICE" && find "$ROOT/local-rc4" -ls && exit 1)
+          echo "panvk=$SO" >> $GITHUB_OUTPUT
+          echo "notice=$NOTICE" >> $GITHUB_OUTPUT
+          echo "ROOT=$ROOT"
+          echo "PANVK=$SO"
+          echo "NOTICES=$NOTICE"
+          ls -la "$ROOT/local-rc4"
+          echo "===== local-rc4/build.sh 内容 ====="
+          cat "$ROOT/local-rc4/build.sh" || true
+
+      - name: Run local-rc4 build script
         env:
           SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
+          PANVK: ${{ steps.src.outputs.panvk }}
+          PANVK_NOTICES: ${{ steps.src.outputs.notice }}
         run: |
           cd "$SOURCE_ROOT"
+          set -o pipefail
+          if bash local-rc4/build.sh 2>&1 | tee /tmp/local-rc4-build.log; then
+            echo "local-rc4/build.sh 执行成功"
+          else
+            echo "local-rc4/build.sh 执行失败，日志如下："
+            tail -100 /tmp/local-rc4-build.log
+            exit 1
+          fi
+
+      - name: Fallback full build if APK not produced
+        env:
+          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
+          PANVK: ${{ steps.src.outputs.panvk }}
+          PANVK_NOTICES: ${{ steps.src.outputs.notice }}
+        run: |
+          cd "$SOURCE_ROOT"
+          APK="$(find . -name '*.apk' | head -1)"
+          if [ -n "$APK" ]; then
+            echo "local-rc4/build.sh 已生成 APK: $APK"
+            exit 0
+          fi
+          echo "未发现 APK，继续按官方脚本构建"
+          chmod +x scripts/*.sh || true
           scripts/gpu-sources.sh
-
-      - name: Build GPU stack with PanVK
-        env:
-          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
-          PANVK: ${{ steps.panvk.outputs.so }}
-          PANVK_NOTICES: ${{ steps.panvk.outputs.notice }}
-        run: |
-          cd "$SOURCE_ROOT"
-          echo "PANVK=$PANVK"
-          echo "PANVK_NOTICES=${PANVK_NOTICES:-<未单独提供>}"
-          scripts/build-gpu.sh lib bundle host
-          scripts/build-gpu.sh driver
-
-      - name: Build components
-        env:
-          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
-        run: |
-          cd "$SOURCE_ROOT"
+          PANVK="$PANVK" PANVK_NOTICES="$PANVK_NOTICES" scripts/build-gpu.sh lib bundle host
+          PANVK="$PANVK" PANVK_NOTICES="$PANVK_NOTICES" scripts/build-gpu.sh driver
           scripts/build.sh
           scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-dns.sh
           scripts/build-installer.sh
-
-      - name: Build APK
-        env:
-          SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
-        run: |
-          cd "$SOURCE_ROOT"
           scripts/build-apk.sh
-          ls -lh build/apk/
 
-      - name: Sign APK
+      - name: Locate and sign APK
         env:
           SOURCE_ROOT: ${{ steps.src.outputs.source_root }}
         run: |
           cd "$SOURCE_ROOT"
+          APK="$(find . -name '*.apk' | head -1)"
+          test -n "$APK" || (echo "没有找到任何 apk" && find . -maxdepth 4 -name '*.apk' && exit 1)
+          echo "找到 APK: $APK"
           keytool -genkeypair -v \
             -keystore "$RUNNER_TEMP/release.keystore" \
             -alias idroid -keyalg RSA -keysize 2048 -validity 10000 \
@@ -132,20 +128,23 @@ jobs:
             -dname "CN=iDroid Local, O=Local, C=CN"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)"
           ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort | tail -1)"
-          "$ZIPALIGN" -p -f 4 build/apk/idroid.apk build/apk/idroid-aligned.apk
+          OUT="$(dirname "$APK")/idroid-panvk-signed.apk"
+          "$ZIPALIGN" -p -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
           "$APKSIGNER" sign \
             --ks "$RUNNER_TEMP/release.keystore" \
             --ks-key-alias idroid \
             --ks-pass pass:android \
             --key-pass pass:android \
-            --out build/apk/idroid-panvk-signed.apk \
-            build/apk/idroid-aligned.apk
-          "$APKSIGNER" verify --print-certs build/apk/idroid-panvk-signed.apk
+            --out "$OUT" \
+            "$RUNNER_TEMP/aligned.apk"
+          "$APKSIGNER" verify --print-certs "$OUT"
+          cp "$OUT" "$GITHUB_WORKSPACE/idroid-panvk-signed.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/idroid-unsigned.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: idroid-panvk
           path: |
-            ${{ steps.src.outputs.source_root }}/build/apk/idroid-panvk-signed.apk
-            ${{ steps.src.outputs.source_root }}/build/apk/idroid.apk
+            idroid-panvk-signed.apk
+            idroid-unsigned.apk
