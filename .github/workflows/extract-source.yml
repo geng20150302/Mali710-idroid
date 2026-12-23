@@ -1,0 +1,77 @@
+name: Extract Source Zip
+
+on:
+  workflow_dispatch:
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate zip
+        id: zip
+        run: |
+          echo "=== 仓库根目录 ==="
+          ls -la
+          ZIP="$(find . -maxdepth 2 -name 'iDroid-RC4-actions-with-NOTICES.zip' | head -1)"
+          if [ -z "$ZIP" ]; then
+            echo "未找到 iDroid-RC4-actions-with-NOTICES.zip，根目录内容如上"
+            exit 1
+          fi
+          echo "zip_path=$ZIP" >> $GITHUB_OUTPUT
+          echo "找到 zip: $ZIP"
+          ls -lh "$ZIP"
+
+      - name: Test zip integrity
+        run: |
+          unzip -t "${{ steps.zip.outputs.zip_path }}" | tail -20
+
+      - name: Extract zip
+        run: |
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q "${{ steps.zip.outputs.zip_path }}" -d extracted
+          echo "=== 解压后顶层结构 ==="
+          find extracted -maxdepth 3 | sort | head -200
+
+      - name: Locate scripts
+        id: scripts
+        run: |
+          echo "=== 查找关键脚本 ==="
+          find extracted -name 'build-gpu.sh' -o -name 'build-apk.sh' -o -name 'gpu-sources.sh' | sort
+          GPU_SH="$(find extracted -name 'build-gpu.sh' -path '*/scripts/*' | head -1)"
+          if [ -z "$GPU_SH" ]; then
+            echo "未找到 scripts/build-gpu.sh，请查看上面的目录结构"
+            exit 1
+          fi
+          ROOT="$(cd "$(dirname "$GPU_SH")/.." && pwd)"
+          echo "source_root=$ROOT" >> $GITHUB_OUTPUT
+          echo "源码根目录: $ROOT"
+          echo "=== 源码根目录内容 ==="
+          ls -la "$ROOT"
+          echo "=== scripts 目录 ==="
+          ls -la "$ROOT/scripts"
+
+      - name: Write tree report
+        run: |
+          {
+            echo "# 源码结构报告"
+            echo
+            echo "zip: ${{ steps.zip.outputs.zip_path }}"
+            echo "source_root: ${{ steps.scripts.outputs.source_root }}"
+            echo
+            echo "## 顶层（深度 2）"
+            find extracted -maxdepth 2 | sort
+            echo
+            echo "## scripts 目录"
+            ls -la "${{ steps.scripts.outputs.source_root }}/scripts" || true
+          } > tree-report.txt
+          cat tree-report.txt
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-tree-report
+          path: tree-report.txt
