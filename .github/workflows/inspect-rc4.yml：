@@ -1,0 +1,26 @@
+name: Inspect RC4 Build Script
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract and print
+        run: |
+          unzip -q iDroid-RC4-actions-with-NOTICES.zip -d extracted
+          ROOT="$(find extracted -maxdepth 3 -name local-rc4 -type d | head -1)/.."
+          ROOT="$(cd "$ROOT" && pwd)"
+          echo "=== ROOT ==="
+          echo "$ROOT"
+          echo "=== local-rc4 目录 ==="
+          ls -la "$ROOT/local-rc4"
+          echo "=== local-rc4/build.sh 内容 ==="
+          cat "$ROOT/local-rc4/build.sh"
+          echo "=== 根目录 scripts 列表 ==="
+          ls -la "$ROOT/scripts" || true
+          echo "=== docs/building.md 前 120 行 ==="
+          sed -n '1,120p' "$ROOT/docs/building.md" || true
